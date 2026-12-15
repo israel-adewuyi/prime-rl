@@ -1,0 +1,33 @@
+model = "exp9-alphabet"
+group_size = 4
+dashboard = false
+
+[client]
+base_url = "http://127.0.0.1:8000/v1"
+
+[concurrency]
+initial_inflight = 128
+min_inflight = 128
+max_inflight = 128
+
+[select]
+include.idx = ["0:32"]
+shuffle = false
+seed = 0
+
+[sampling]
+temperature = 0.8
+max_completion_tokens = 128
+
+[[source]]
+name = "alphabet-sort-heldout"
+env.taskset.id = "alphabet-sort"
+env.taskset.split = "train"
+env.taskset.min_turns = 1
+env.taskset.max_turns = 3
+env.taskset.min_names_per_turn = 1
+env.taskset.max_names_per_turn = 5
+env.taskset.task.similarity_power = 4
+env.taskset.task.power_per_turn = true
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"

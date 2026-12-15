@@ -1,0 +1,11 @@
+# Exp5 alphabet-solo. Model and tokenizer paths come from the checked local snapshots.
+[vllm]
+seed = 42
+dtype = "bfloat16"
+max_model_len = 4096
+tensor_parallel_size = 1
+max_num_seqs = 128
+kv_cache_memory_bytes = 8589934592
+gpu_memory_utilization = 0.10
+enforce_eager = true
+enable_prefix_caching = false
