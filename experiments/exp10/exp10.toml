@@ -1,0 +1,86 @@
+# Exp10 · GSM8K. Edit this file for training, checkpoint selection and evaluation.
+# The smoke section is ignored during the full run.
+
+[training]
+max_steps = 100
+batch_size = 256                 # rollouts per update
+group_size = 16                  # rollouts per training question
+temperature = 1.0
+max_completion_tokens = 1024
+shuffle = true
+seed = 0                         # question order
+seq_len = 8192                   # packed tokens per microbatch. Passed both H100 smoke steps
+max_off_policy_steps = 0         # require the current policy for every training rollout
+
+[optimizer]
+type = "adamw"
+lr = 1e-6
+weight_decay = 0.01
+betas1 = 0.9
+betas2 = 0.999
+max_norm = 1.0
+
+[scheduler]
+type = "constant"
+
+[algorithm]
+type = "grpo"
+
+[loss]
+type = "ipo"
+eps = 0.3
+adv_tau = 1.0
+max_importance_ratio = 10000.0
+
+[checkpoints]
+steps = [30, 50, 80]             # model weights after these updates only
+
+[evaluation]
+questions = 64                   # fixed subset of the official test split
+group_size = 1                   # independent samples per question
+temperature = 0.8
+max_completion_tokens = 1024
+shuffle = false                  # false takes the first N test rows
+seed = 0                         # selection seed if shuffle is enabled
+jobs = 3                         # concurrent checkpoint evaluations after training
+gpu_memory_utilization = 0.20    # per evaluation engine, overrides the training value
+
+[smoke]
+steps = 2
+seq_len = 8192                   # live training pack. Compare the same samples at all three limits
+compare = [4096, 6144, 8192]
+
+[reconstruction]
+methods = ["mp", "oht", "fixed"]
+ranks = [0, 1, 2, 4, 8, 16, 32, 64, 80, 96, 112, 128, 192, 256, 512, 896]
+projections = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+[model]
+name = "Qwen/Qwen2.5-0.5B-Instruct"
+revision = "7ae557604adf67be50417f59c2c2f167def9a775"
+
+[dataset]
+name = "openai/gsm8k"
+config = "main"
+revision = "740312add88f781978c0658806c59bc2815b9866"
+task = "gsm8k"
+train_split = "train"
+eval_split = "test"
+
+[runtime]
+train_inflight = 128
+train_admission_burst = 128
+eval_inflight = 128
+attention = "flash_attention_2"
+matmul_precision = "highest"
+native_sampler = true           # avoid incompatible FlashInfer compilation on ai4ui
+
+[vllm]
+seed = 42
+dtype = "bfloat16"
+max_model_len = 2048             # prompt plus completion for a single GSM8K response
+tensor_parallel_size = 1
+max_num_seqs = 128
+gpu_memory_utilization = 0.40    # single rollout engine sharing the GPU with the trainer
+enforce_eager = true
+enable_prefix_caching = false

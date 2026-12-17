@@ -30,6 +30,9 @@ class FileSystemWeightSender(WeightSender):
     ):
         super().__init__(output_dir, config.timeout)
         self.lora_config = lora_config
+        self.export_steps = frozenset(config.export_steps)
+        if self.export_steps and lora_config is not None:
+            raise ValueError("export_steps requires full-model filesystem broadcasts")
         self.logger.debug("Initialized filesystem weight broadcast")
 
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
@@ -57,6 +60,22 @@ class FileSystemWeightSender(WeightSender):
             state_dict = convert_state_dict_to_hf(model, state_dict)
             self.logger.debug(f"Saving weights to {step_dir}")
             save_state_dict_parallel(state_dict, step_dir)
+            if step in self.export_steps and self.world.is_master:
+                self._export_weights(step_dir)
+
+    def _export_weights(self, step_dir: Path) -> None:
+        """Keep the completed shards alive after broadcast cleanup on the same filesystem."""
+        target = self.output_dir / "weights" / step_dir.name
+        shards = list(step_dir.glob("*.safetensors"))
+        index = step_dir / "model.safetensors.index.json"
+        if not shards or (len(shards) > 1 and not index.exists()):
+            raise RuntimeError(f"Incomplete model broadcast in {step_dir}")
+        target.mkdir(parents=True, exist_ok=False)
+        if index.exists():
+            shards.append(index)
+        for path in shards:
+            (target / path.name).hardlink_to(path)
+        self.logger.info(f"Exported model weights to {target}")
 
 
 class FileSystemWeightReceiver(WeightReceiver):

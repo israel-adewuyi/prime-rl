@@ -45,6 +45,8 @@ class BaseWeightBroadcastConfig(BaseConfig):
 
 class FileSystemWeightBroadcastConfig(BaseWeightBroadcastConfig):
     type: Literal["filesystem"] = "filesystem"
+    export_steps: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list)
+    """Retain model weights at these policy versions, without optimizer or resume state."""
 
 
 class InMemoryWeightBroadcastConfig(BaseWeightBroadcastConfig):
