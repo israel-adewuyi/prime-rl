@@ -73,7 +73,7 @@ def main():
         config = dump_resolved_config(evaluation)
         config.update(model=name, dry_run=a.dry_run, output_dir=str(tmp))
         config["client"]["base_url"] = endpoint
-        config["run"]["name"] = a.name
+        config["run"].update(name=a.name, dir=a.name)
         config_path = tmp / "eval.json"
         config_path.write_text(json.dumps(config))
         cmd = [str(EVAL), "@", str(config_path)]
@@ -89,6 +89,10 @@ def main():
         print(a.name, engine, cmd, flush=True)
         if a.dry_run:
             subprocess.run([*cmd, "--dry-run"], cwd=ROOT, check=True)
+            resolved = tmp / a.name / "configs/attempt_1/resolved/eval.json"
+            checked = json.loads(resolved.read_text())
+            if checked["model"] != name or checked["client"]["base_url"] != endpoint:
+                raise ValueError("Evaluation would contact the wrong served model")
             return
         if not (a.model / "model.safetensors").is_file():
             raise FileNotFoundError(a.model)
