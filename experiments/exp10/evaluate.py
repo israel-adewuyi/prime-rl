@@ -96,13 +96,18 @@ def main():
             return
         if not (a.model / "model.safetensors").is_file():
             raise FileNotFoundError(a.model)
-        # Serialize GPU memory profiling only. Once ready, the engines can score concurrently.
+        # Startup profiles free memory. Another engine must not release its cache
+        # during that window. Scoring itself can still run concurrently.
         fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             with serving(engine, a.gpu, endpoint, name):
                 fcntl.flock(fd, fcntl.LOCK_UN)
-                subprocess.run(cmd, cwd=ROOT, check=True)
+                try:
+                    subprocess.run(cmd, cwd=ROOT, check=True)
+                finally:
+                    # Keep the lock through serving.__exit__, including failure cleanup.
+                    fcntl.flock(fd, fcntl.LOCK_EX)
         finally:
             os.close(fd)
         episodes = scores(tmp / a.name, rows, e["group_size"])
