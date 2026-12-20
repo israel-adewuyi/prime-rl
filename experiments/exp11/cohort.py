@@ -1,8 +1,10 @@
 """Generate matched single-turn responses, score each complete question group and use PrimeRL packing."""
 
 import asyncio
+import json
 
 import verifiers.v1 as vf
+from gsm8k.taskset import VERIFY, GSM8KTask
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.utils.loaders import load_environment
 
@@ -14,9 +16,32 @@ from prime_rl.trainer.rl.data import DataLoader
 from .sweep import SWEEP
 
 
+class ScorableGSM8KTask(GSM8KTask):
+    @vf.reward(weight=1.0)
+    async def correct(self, trace: vf.Trace, runtime: vf.Runtime) -> float:
+        prediction = trace.last_reply
+        if "\x00" not in prediction:
+            return await super().correct(trace, runtime)
+
+        # execve cannot carry NUL. Decode inside the same verifier interpreter
+        # so the original script sees every character, including embedded NULs.
+        interpreter, script = await runtime.prepare_uv_script(VERIFY, activate=False)
+        decode = (
+            "import json, runpy, sys\n"
+            "sys.argv = sys.argv[1:]\n"
+            "sys.argv[2] = json.loads(sys.argv[2])\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+        result = await runtime.run([interpreter, "-c", decode, script, self.data.answer, json.dumps(prediction)], {})
+        if result.exit_code != 0:
+            raise RuntimeError(f"verify.py failed: {result.stderr.strip()[-500:]}")
+        return float(result.stdout.strip().splitlines()[-1])
+
+
 async def collect(capture, tasks, source, clients, algorithm, packer):
     env = load_environment(source.env)
     permits = asyncio.Semaphore(SWEEP["max_inflight"])
+    tasks = {idx: ScorableGSM8KTask(task.data, task.config) for idx, task in tasks.items()}
 
     async def episode(idx, answer):
         sampling = vf.SamplingConfig(**source.sampling.to_sampling_args())
@@ -34,7 +59,9 @@ async def collect(capture, tasks, source, clients, algorithm, packer):
                         if reward.score not in (0.0, 1.0) or trace.reward != reward.score:
                             raise ValueError(f"Unexpected GSM8K score at {idx}/{answer}")
                         return result
-                print(f"Failed slot {idx}/{answer} attempt {attempt + 1}: {result.last_error}", flush=True)
+                error = result.last_error or next((t.last_error for t in result.traces if t.last_error), None)
+                reason = error.message if error else "missing score or unexpected trace count"
+                print(f"Failed slot {idx}/{answer} attempt {attempt + 1}: {reason}", flush=True)
                 if attempt < 2:
                     await asyncio.sleep(2**attempt)
             raise RuntimeError(f"Unscored answer for question {idx}, slot {answer}")
