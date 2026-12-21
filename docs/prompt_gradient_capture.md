@@ -22,6 +22,18 @@ steps are one-based, unique, positive, and no greater than `max_steps` when
 a maximum is configured. A statistic at update 1 describes the weights
 entering the first update.
 
+## Packing and host memory
+
+Gradient capture uses **one trainer GPU**. Inference can run separately.
+For multi-turn runs, set `packing_strategy = "rollout"` in the
+`[orchestrator]` section of `rl.toml` to avoid storing partial rollout gradients
+on the CPU. Check that `snr/peak_partial_traces` is zero. The accumulator's
+`statistics_device` setting is independent of packing.
+
+The default `"sequence"` strategy can also report zero when every rollout
+happens to fit together. See [Rollout packing](configuration.md#rollout-packing)
+for token limits and error behavior.
+
 ## Statistics
 
 Each distinct `trace_id` contributes one rollout gradient. Within a microbatch,

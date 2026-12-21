@@ -4,7 +4,9 @@ import msgspec
 import numpy as np
 import pytest
 
+from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.orchestrator.batch import (
+    BatchPacker,
     _is_multimodal_sample,
     build_bin_cost,
     pad_micro_batch,
@@ -158,6 +160,81 @@ def test_prepare_batch_preserves_branch_identity(make_training_example, identifi
         assert len(batch.trace_ids) == len(batch.branch_indices) == len(batch.sequence_lengths)
         seen.update(zip(batch.trace_ids, batch.branch_indices, strict=True))
     assert seen == {(f"trace-{i}", i) for i in range(identified_count)} | {("", -1)}
+
+
+def _branch(trace_id: str, index: int, length: int) -> TrainingSample:
+    sample = make_sized_training_example(length)
+    sample.trace_id = trace_id
+    sample.branch_index = index
+    return sample
+
+
+def test_rollout_packing_preserves_sequences_and_shares_space(monkeypatch):
+    # A fills one bin. B and C can share the other even though B's branches arrive out of order by size.
+    samples = [_branch("b", 0, 1), _branch("a", 0, 5), _branch("c", 0, 4), _branch("b", 1, 3), _branch("a", 1, 3)]
+    samples[3].rl_weights = [0.0, 0.0, 0.5]
+    monkeypatch.setattr("prime_rl.orchestrator.batch.AutoConfig.from_pretrained", lambda *args, **kwargs: None)
+    config = OrchestratorConfig.model_validate(
+        {"seq_len": 8, "packing_strategy": "rollout", "renderer": {"name": "default"}}
+    )
+    batches = BatchPacker(config).pack(samples)[0]
+    assert len(batches) == 2
+    a, bc = sorted(batches, key=lambda batch: batch.trace_ids[0])
+    assert a.trace_ids == ["a", "a"] and a.branch_indices == [0, 1]
+    assert a.sequence_lengths == a.seq_lens == [5, 3]
+    assert bc.trace_ids == ["b", "b", "c"] and bc.branch_indices == [0, 1, 0]
+    assert bc.sequence_lengths == bc.seq_lens == [1, 3, 4]
+    assert bc.position_ids == [0, 0, 1, 2, 0, 1, 2, 3]
+    assert bc.loss_mask == [True, False, False, True, False, False, False, True]
+    assert bc.advantages == [1, 0, 0, 1, 0, 0, 0, 1]
+    assert bc.rl_weights == [1, 0, 0, 0.5, 1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("lengths", [(9,), (5, 4)])
+def test_rollout_limit_checked_before_truncation(lengths):
+    samples = [_branch("too-long", i, length) for i, length in enumerate(lengths)]
+    with pytest.raises(ValueError, match="too-long.*9 tokens.*seq_len=8"):
+        prepare_batch(samples, 8, 1, build_bin_cost(None), packing_strategy="rollout")
+
+    default = prepare_batch(samples, 8, 1, build_bin_cost(None))
+    assert default == prepare_batch(samples, 8, 1, build_bin_cost(None), packing_strategy="sequence")
+    assert sum(len(batch.input_ids) for batch in default[0]) == sum(min(length, 8) for length in lengths)
+
+
+def test_rollout_packing_requires_identity():
+    with pytest.raises(ValueError, match="trace_id"):
+        prepare_batch([make_sized_training_example(3)], 8, 1, build_bin_cost(None), packing_strategy="rollout")
+
+
+def test_rollout_packing_reserves_padding_space():
+    samples = [_branch("a", 0, 5), _branch("b", 0, 4)]
+    batches = prepare_batch(samples, 10, 1, build_bin_cost(None), pad_to_multiple_of=4, packing_strategy="rollout")
+    assert sorted(len(batch.input_ids) for batch in batches[0]) == [4, 8]
+    with pytest.raises(ValueError, match="12 with padding"):
+        prepare_batch(
+            [_branch("a", 0, 9)], 10, 1, build_bin_cost(None), pad_to_multiple_of=4, packing_strategy="rollout"
+        )
+
+
+def test_first_fit_decreasing_uses_whole_rollout_lengths():
+    # Packing in arrival order would put D and C together and require three bins.
+    samples = [_branch("d", 0, 3), _branch("c", 0, 4), _branch("b", 0, 5), _branch("a", 0, 3), _branch("a", 1, 3)]
+    batches = prepare_batch(samples, 9, 1, build_bin_cost(None), packing_strategy="rollout")[0]
+    assert sorted(batch.trace_ids for batch in batches) == [["a", "a", "d"], ["b", "c"]]
+
+
+def test_rollout_packing_rejects_incompatible_router_replay():
+    samples = [_branch("a", 0, 2), _branch("a", 1, 2)]
+    samples[0].routed_experts = _routed_experts([[[0]], [[1]]])
+    with pytest.raises(ValueError, match="Rollout 'a'.*routed experts"):
+        prepare_batch(samples, 4, 1, build_bin_cost(None), packing_strategy="rollout")
+
+
+def test_rollout_packing_rebalances_only_whole_rollouts():
+    # One initial bin must be split for two workers. Its heaviest sequences belong to the same trace.
+    samples = [_branch("a", 0, 5), _branch("b", 0, 2), _branch("a", 1, 4), _branch("b", 1, 1)]
+    batches = prepare_batch(samples, 12, 2, build_bin_cost(make_flops_config()), packing_strategy="rollout")
+    assert sorted(batch.trace_ids for batch in _flatten_batches(batches)) == [["a", "a"], ["b", "b"]]
 
 
 def test_prepare_sample_truncation_keeps_identity():

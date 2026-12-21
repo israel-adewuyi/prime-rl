@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 from transformers import AutoConfig
 
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.orchestrator import OrchestratorConfig, PackingStrategy
 from prime_rl.transports.batch.types import MicroBatch, MMImageRef, MMRefs, RoutedExperts, SamplingMask, TrainingSample
 from prime_rl.utils.logger import get_logger
 
@@ -500,16 +500,16 @@ class _MicroBatchBin:
         self.length += len(sample.input_ids)
 
     def workload(self, bin_cost: Callable[[Sequence[int]], int]) -> int:
-        return bin_cost([len(sample.input_ids) for sample in self.samples])
+        return bin_cost([length for sample in self.samples for length in sample.sequence_lengths])
 
     def split_by_workload(self, bin_cost: Callable[[Sequence[int]], int]) -> tuple["_MicroBatchBin", "_MicroBatchBin"]:
         # Greedily place the heaviest sample on the currently lighter side (longest-processing-time).
-        ranked = sorted(self.samples, key=lambda sample: -bin_cost([len(sample.input_ids)]))
+        ranked = sorted(self.samples, key=lambda sample: -bin_cost(sample.sequence_lengths))
         left: list[MicroBatch] = []
         right: list[MicroBatch] = []
         left_workload = right_workload = 0
         for sample in ranked:
-            sample_workload = bin_cost([len(sample.input_ids)])
+            sample_workload = bin_cost(sample.sequence_lengths)
             if left_workload <= right_workload:
                 left.append(sample)
                 left_workload += sample_workload
@@ -596,7 +596,8 @@ def _materialize_bin(bin_content: _MicroBatchBin) -> MicroBatch:
         trace_ids.extend(sample.trace_ids or [""] * len(sample.sequence_lengths))
         branch_indices.extend(sample.branch_indices or [-1] * len(sample.sequence_lengths))
 
-    sequence_lengths = [len(sample.input_ids) for sample in bin_content.samples]
+    # A packing item may contain several branches. They remain separate loss and attention sequences.
+    sequence_lengths = [length for sample in bin_content.samples for length in sample.sequence_lengths]
     assert sum(sequence_lengths) == len(input_ids), (sequence_lengths, len(input_ids))
     assert sum(seq_lens) == len(input_ids), (seq_lens, len(input_ids))
 
@@ -821,25 +822,58 @@ def _pad_group_for_distribution(group: list[MicroBatch], num_train_workers: int)
     return group
 
 
+def _prepare_rollouts(samples: list[TrainingSample], seq_len: int, pad_to_multiple_of: int) -> list[MicroBatch]:
+    """Build one indivisible packing item per trace, including during worker rebalancing."""
+    by_trace: dict[str, list[TrainingSample]] = {}
+    for sample in samples:
+        if not sample.trace_id:
+            raise ValueError("Rollout packing requires a trace_id on every training sample")
+        by_trace.setdefault(sample.trace_id, []).append(sample)
+
+    items: list[MicroBatch] = []
+    for trace_id, branches in by_trace.items():
+        # Check raw lengths before prepare_sample can truncate an individual branch.
+        length = sum(len(branch.token_ids) for branch in branches)
+        padded = length + (-length % pad_to_multiple_of)
+        if padded > seq_len:
+            raise ValueError(
+                f"Rollout {trace_id!r} requires {length} tokens ({padded} with padding), exceeding seq_len={seq_len}"
+            )
+        if len({branch.routed_experts is None for branch in branches}) > 1:
+            raise ValueError(f"Rollout {trace_id!r} mixes sequences with and without routed experts")
+        prepared = [prepare_sample(branch, seq_len) for branch in branches]
+        items.append(prepared[0] if len(prepared) == 1 else _materialize_bin(_MicroBatchBin(prepared, length)))
+    return items
+
+
 def prepare_batch(
     rollouts: list[TrainingSample],
     seq_len: int,
     num_train_workers: int,
     bin_cost: Callable[[Sequence[int]], int],
     pad_to_multiple_of: int = 1,
+    packing_strategy: PackingStrategy = "sequence",
 ) -> list[list[MicroBatch]]:
     """
-    Prepare a batch of problems for each GPU. Each batch is a list of micro batches.
-    Each micro batch is shape [1, seq_len], the number of samples is not fixed per micro batch.
+    Pack training samples for each worker. Rollout mode keeps each trace together
+    and checks its full token count before any sequence can be truncated.
 
     FSDP requires all ranks to execute the same operations at each step. If one rank
     processes a multimodal batch (triggering the vision encoder) while another processes
     a text-only batch, the all-gather will hang. We separate micro batches by modality
     and distribute them so that at each step index, all ranks see the same modality.
     """
-    all_samples = [prepare_sample(rollout, seq_len) for rollout in rollouts]
+    if packing_strategy == "rollout":
+        all_samples = _prepare_rollouts(rollouts, seq_len, pad_to_multiple_of)
+        # Reserve space for alignment even when seq_len is not a multiple of the padding interval.
+        capacity = seq_len - seq_len % pad_to_multiple_of
+    elif packing_strategy == "sequence":
+        all_samples = [prepare_sample(rollout, seq_len) for rollout in rollouts]
+        capacity = seq_len
+    else:
+        raise ValueError(f"Unknown packing strategy: {packing_strategy!r}")
 
-    micro_batches = packed_samples_into_micro_bs(all_samples, seq_len, num_train_workers, bin_cost)
+    micro_batches = packed_samples_into_micro_bs(all_samples, capacity, num_train_workers, bin_cost)
     micro_batches = [pad_micro_batch(micro_batch, pad_to_multiple_of) for micro_batch in micro_batches]
 
     # Separate by modality so each step index has uniform modality across all ranks
@@ -870,6 +904,7 @@ class BatchPacker:
         self.seq_len = config.seq_len
         self.num_train_workers = config.num_train_workers
         self.pad_to_multiple_of = config.pad_to_multiple_of
+        self.packing_strategy = config.packing_strategy
         try:
             model_config = AutoConfig.from_pretrained(
                 config.model.name, trust_remote_code=config.tokenizer.trust_remote_code
@@ -889,4 +924,5 @@ class BatchPacker:
             num_train_workers=self.num_train_workers,
             bin_cost=self.bin_cost,
             pad_to_multiple_of=self.pad_to_multiple_of,
+            packing_strategy=self.packing_strategy,
         )

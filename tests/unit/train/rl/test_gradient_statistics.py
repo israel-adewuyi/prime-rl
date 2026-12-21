@@ -5,9 +5,12 @@ import torch
 from torch import nn
 
 from prime_rl.configs.trainer import GradientCaptureConfig, IPOLossConfig
+from prime_rl.orchestrator.batch import build_bin_cost, prepare_batch
+from prime_rl.trainer.rl.data import DataLoader
 from prime_rl.trainer.rl.gradient_statistics import CUDAGradientStatistics, GradientStatistics
 from prime_rl.trainer.rl.gradients import RolloutGradientCapture
 from prime_rl.trainer.rl.loss import compute_loss, setup_rl_loss_fn
+from prime_rl.transports.batch.types import TrainingSample
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
@@ -182,6 +185,45 @@ def test_capture_counts_masked_real_rollouts_but_skips_padding(statistics_device
     assert metrics["snr/variance"] > 0.0
     assert metrics["snr/value"] == pytest.approx(0.5)
     assert capture.statistics.gradient_sum == {}
+
+
+@pytest.mark.parametrize(("strategy", "peak_partial"), [("sequence", 2), ("rollout", 0)])
+def test_packing_strategy_preserves_rollout_statistics(statistics_device, strategy, peak_partial):
+    # Sequence packing puts both long branches first. Each complete rollout fits in six tokens.
+    samples = [
+        TrainingSample(
+            trace_id=trace,
+            token_ids=[value] * length,
+            mask=[False] * (length - 1) + [True],
+            logprobs=[0.0] * length,
+            temperatures=[1.0] * length,
+            advantages=[1.0] * length,
+            env_name="test",
+        )
+        for trace, value, length in [("a", 1, 4), ("b", 2, 4), ("a", 3, 2), ("b", 4, 2)]
+    ]
+    packed = prepare_batch(samples, 8, 1, build_bin_cost(None), packing_strategy=strategy)[0]
+    batches = [DataLoader.micro_batch_to_tensor(batch) for batch in packed]
+    model = nn.Linear(1, 1, bias=False).to(statistics_device)
+    config = GradientCaptureConfig(steps=[1], verify=True, statistics_device=statistics_device.type)
+    capture = RolloutGradientCapture(model, config, batches)
+    for batch in batches:
+        capture.before_forward()
+        x = batch["input_ids"].to(statistics_device, dtype=torch.float32).reshape(-1, 1)
+        outputs = model(x).flatten() * batch["loss_mask"].to(statistics_device).flatten()
+        losses = [part.sum() for part in outputs.split(batch["sequence_lengths"])]
+        loss = torch.stack(losses).sum()
+        capture.capture_microbatch(loss, losses)
+        loss.backward()
+
+    # With one active token per branch, the rollout gradients are 1+3 and 2+4.
+    metrics = capture.finish_step()
+    assert metrics["snr/peak_partial_traces"] == peak_partial
+    assert metrics["snr/count"] == 2
+    assert metrics["snr/mean_norm"] == pytest.approx(5.0)
+    assert metrics["snr/variance"] == pytest.approx(2.0)
+    assert metrics["snr/value"] == pytest.approx(12.5)
+    assert model.weight.grad.item() == pytest.approx(10.0)
 
 
 def test_capture_sums_packed_and_split_branches(statistics_device):

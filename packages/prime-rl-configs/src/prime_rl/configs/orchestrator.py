@@ -520,6 +520,9 @@ class ConcurrencyConfig(BaseConfig):
 TRAIN_TOP_K_BOUND = 512
 
 
+PackingStrategy: TypeAlias = Literal["sequence", "rollout"]
+
+
 class OrchestratorConfig(BaseConfig):
     model: ModelConfig = ModelConfig()
     """The model being trained: its model fields plus the client of the live
@@ -582,7 +585,10 @@ class OrchestratorConfig(BaseConfig):
     """Adaptive in-flight concurrency control (``[orchestrator.concurrency]``)."""
 
     seq_len: int = 2048
-    """Training sequence length. Shorter samples are padded; longer samples are truncated."""
+    """Microbatch token limit. Sequence packing truncates long sequences. Rollout packing rejects oversized traces."""
+
+    packing_strategy: PackingStrategy = "sequence"
+    """Pack individual sequences or keep all sequences from each rollout together in one microbatch."""
 
     num_train_workers: int = Field(1, ge=1)
     """Trainer data-parallel world size (trainer world size // cp). The orchestrator packs one micro-batch list per DP rank, so this must match the trainer topology. Auto-filled by the ``rl`` entrypoint; set explicitly for standalone orchestrator runs."""

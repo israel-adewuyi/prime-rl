@@ -752,6 +752,20 @@ def test_tokenizer_chat_template_mismatch_raises():
         )
 
 
+def test_packing_strategy_from_rl_toml(tmp_path):
+    config_file = tmp_path / "rl.toml"
+    settings = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
+    write_toml(config_file, settings)
+    assert cli(RLConfig, args=["@", str(config_file)]).orchestrator.packing_strategy == "sequence"
+
+    settings["orchestrator"]["packing_strategy"] = "rollout"
+    write_toml(config_file, settings)
+    assert cli(RLConfig, args=["@", str(config_file)]).orchestrator.packing_strategy == "rollout"
+
+    with pytest.raises(ValidationError, match="packing_strategy"):
+        OrchestratorConfig.model_validate({"packing_strategy": "unknown"})
+
+
 def test_shared_seq_len_propagates_to_subconfigs():
     config = RLConfig.model_validate(
         {

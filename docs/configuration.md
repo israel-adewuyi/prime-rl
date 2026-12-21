@@ -8,6 +8,7 @@ Every `prime-rl` entrypoint uses [`pydantic-config`](https://github.com/PrimeInt
 
 - [Sources and Precedence](#sources-and-precedence)
 - [TOML Composition](#toml-composition)
+- [Rollout packing](#rollout-packing)
 - [CLI Overrides](#cli-overrides)
 - [Inspecting and Validating](#inspecting-and-validating)
 - [Syntax](#syntax)
@@ -41,6 +42,33 @@ uv run rl @ base.toml --trainer @ trainer.toml                 # mixed
 ```
 
 > Mind the space: `@ path/to/x.toml`, not `@path/to/x.toml`.
+
+## Rollout packing
+
+To keep all training sequences from each rollout in the same microbatch,
+set `packing_strategy` in the `[orchestrator]` section of `rl.toml`.
+
+```toml
+[orchestrator]
+packing_strategy = "rollout"
+```
+
+Both strategies use first fit decreasing. The packer sorts items from longest
+to shortest and puts each in the first microbatch with room.
+
+| `packing_strategy` | Packing item | If the item exceeds `orchestrator.seq_len` |
+| --- | --- | --- |
+| `"sequence"` (default) | One training sequence. Sequences from a rollout can land in different microbatches. | Truncate the sequence. For text, keep the first `seq_len` tokens, including context. |
+| `"rollout"` | All training sequences sharing a `trace_id`. Every sample must have an ID. | Raise `ValueError` before truncation, with the trace ID, required tokens and limit. |
+
+Rollout size includes repeated context in each sequence. For example, two
+sequences of 9,000 and 8,000 tokens exceed a 16,384-token limit even though
+each fits alone. The packer also reserves room for required alignment padding.
+Several complete rollouts can share a microbatch. Each sequence retains its
+own attention boundary, positions and loss mask.
+
+See [Packing and host memory](prompt_gradient_capture.md#packing-and-host-memory)
+for how to check whether the trainer held any partial gradients.
 
 ## CLI Overrides
 
