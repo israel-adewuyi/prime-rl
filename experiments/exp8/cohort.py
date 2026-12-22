@@ -27,7 +27,7 @@ class SeededAlphabetSort(AlphabetSortEnv):
                     break
 
 
-async def collect(capture, tasks, env, clients, source, max_inflight):
+async def collect(capture, tasks, env, clients, source, max_inflight, *, max_attempts=1):
     permits = asyncio.Semaphore(max_inflight)
     model = clients.model_name
 
@@ -37,11 +37,17 @@ async def collect(capture, tasks, env, clients, source, max_inflight):
             capture.request_seed(prompt_id, replica, turn) for turn in range(len(task.data.info["user_turns"]))
         )
         turn_seeds.set(seeds)
-        sampling = vf.SamplingConfig(**source.sampling.to_sampling_args())
-        ctx = ModelContext(model, clients.train_client, sampling)
         async with permits:
-            result = await env.run_episode(task, ctx)
-            await clients.finish_sessions([trace.id for trace in result.traces])
+            for attempt in range(1, max_attempts + 1):
+                sampling = vf.SamplingConfig(**source.sampling.to_sampling_args())
+                ctx = ModelContext(model, clients.train_client, sampling)
+                result = await env.run_episode(task, ctx)
+                await clients.finish_sessions([trace.id for trace in result.traces])
+                if result.ok and len(result.traces) == 1 and "alphabet_sort" in result.traces[0].rewards:
+                    return result
+                if attempt < max_attempts:
+                    print(f"Retrying task {prompt_id}, slot {replica} after attempt {attempt}", flush=True)
+                    await asyncio.sleep(2 ** (attempt - 1))
         return result
 
     pending = {}

@@ -106,4 +106,4 @@ async def collect(capture, tasks, source, clients, algorithm, packer):
         "rollouts/nonzero_fraction": len(samples) / capture.batch_size,
         "trainer/packs": len(batches),
     }
-    return batches, len(samples), scores, stats
+    return batches, len(samples), {"correct_by_question": scores}, stats

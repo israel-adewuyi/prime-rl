@@ -13,13 +13,14 @@ CONFIG = tomllib.loads((HERE / "exp11.toml").read_text())
 SWEEP = CONFIG["sweep"]
 
 
-def captures():
-    for label in CONFIG["policies"]:
-        seeds = zip(SWEEP["question_seeds"], SWEEP["engine_seeds"], strict=True)
+def captures(config=CONFIG):
+    sweep = config["sweep"]
+    for label in config["policies"]:
+        seeds = zip(sweep["question_seeds"], sweep["engine_seeds"], strict=True)
         for repeat, (prompt, engine) in enumerate(seeds, 1):
-            for batch in SWEEP["batch_sizes"]:
-                settings = [(batch // k, SWEEP["allocation_temperature"]) for k in SWEEP["answers_per_question"]]
-                settings += [(SWEEP["temperature_questions"], t) for t in SWEEP["temperatures"]]
+            for batch in sweep["batch_sizes"]:
+                settings = [(batch // k, sweep["allocation_temperature"]) for k in sweep["answers_per_question"]]
+                settings += [(sweep["temperature_questions"], t) for t in sweep["temperatures"]]
                 for questions, temp in dict.fromkeys(settings):
                     if batch % questions:
                         raise ValueError("Incomplete question group")
@@ -51,17 +52,17 @@ def model_paths(label):
     return str(path), str(tokenizer)
 
 
-def configs(capture, paths, state, port, verify=False):
+def configs(capture, paths, state, port, verify=False, *, config=CONFIG):
     from prime_rl.configs.inference import InferenceConfig
     from prime_rl.configs.orchestrator import OrchestratorConfig
     from prime_rl.configs.trainer import TrainerConfig
 
     model, tokenizer = paths
-    trainer = deepcopy(CONFIG["trainer"])
+    trainer = deepcopy(config["trainer"])
     trainer["model"]["name"] = model
     trainer["gradient_capture"]["verify"] = verify
     trainer.update(tokenizer=dict(name=tokenizer), output_dir=state)
-    orch = deepcopy(CONFIG["orchestrator"])
+    orch = deepcopy(config["orchestrator"])
     orch.update(
         tokenizer=dict(name=tokenizer),
         batch_size=capture.batch_size,
@@ -70,7 +71,7 @@ def configs(capture, paths, state, port, verify=False):
     orch["train"]["select"].update(seed=capture.prompt_seed, limit=capture.prompt_count)
     orch["train"]["group_size"] = capture.group_size
     orch["train"]["sampling"]["temperature"] = capture.temperature
-    infer = deepcopy(CONFIG["inference"])
+    infer = deepcopy(config["inference"])
     infer.update(output_dir=state)
     infer["server"]["port"] = port
     infer["vllm"].update(

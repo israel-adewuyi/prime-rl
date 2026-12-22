@@ -1,4 +1,4 @@
-"""Exp11 on one GPU. Launch with uv run --offline --no-sync python -m experiments.exp11.run."""
+"""Exp11 or Exp8.1 on one GPU. Launch with uv run --offline --no-sync python -m experiments.exp11.run."""
 
 import argparse
 import asyncio
@@ -14,7 +14,7 @@ from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
 
-from .sweep import CONFIG, ROOT, captures, configs, model_paths, questions
+from .sweep import CONFIG, ROOT, captures, configs
 
 
 def save(path, value):
@@ -53,11 +53,14 @@ def worker(args, rows):
     from prime_rl.utils.config import dump_resolved_config
     from prime_rl.utils.pathing import create_attempt_dirs
 
-    from .cohort import collect
+    if args.experiment == "exp8.1":
+        from experiments.exp81.cohort import collect
+    else:
+        from .cohort import collect
 
     launch = json.loads((args.state / "launch.json").read_text())
     paths = launch["paths"]
-    trainer, orch, infer = configs(rows[0], paths, args.state, args.port, args.verify)
+    trainer, orch, infer = configs(rows[0], paths, args.state, args.port, args.verify, config=args.sweep.CONFIG)
     (source,) = orch.train.source
     clients = InferenceClient(
         orch.model.client,
@@ -77,9 +80,9 @@ def worker(args, rows):
                 if completed(run, c, launch["sha"]):
                     continue
                 start = time.monotonic()
-                _, resolved, _ = configs(c, paths, args.state, args.port, args.verify)
+                _, resolved, _ = configs(c, paths, args.state, args.port, args.verify, config=args.sweep.CONFIG)
                 (source,) = resolved.train.source
-                tasks = questions(source)
+                tasks = args.sweep.questions(source)
                 run.mkdir(exist_ok=True, parents=True)
                 cfg, logs = create_attempt_dirs(run)
                 for role, config in (("trainer", trainer), ("orchestrator", resolved), ("inference", infer)):
@@ -99,7 +102,7 @@ def worker(args, rows):
                         **launch,
                         condition=asdict(c),
                         question_ids=list(tasks),
-                        correct_by_question=scores,
+                        **scores,
                         scored_by_question=dict.fromkeys(tasks, c.group_size),
                         active=active,
                         optimizer_step=False,
@@ -128,18 +131,18 @@ def launch(args, rows, sha):
     from prime_rl.utils.config import dump_resolved_config
     from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS, DEFAULT_INFERENCE_ENV_VARS, ProcessGroup
 
-    paths = model_paths(rows[0].checkpoint)
+    paths = args.sweep.model_paths(rows[0].checkpoint)
     workers = args.output / ".workers"
     workers.mkdir(exist_ok=True, parents=True)
     state = Path(tempfile.mkdtemp(prefix=f"{args.checkpoint}-rep{args.repeat}-", dir=workers))
-    _, _, infer = configs(rows[0], paths, state, args.port)
+    _, _, infer = configs(rows[0], paths, state, args.port, config=args.sweep.CONFIG)
     save(state / "inference.json", dump_resolved_config(infer))
     command = [sys.executable, "-Bu", "-m", "experiments.exp11.run", *sys.argv[1:], "--state", str(state)]
     engine = [str(Path(sys.executable).with_name("inference")), "@", str(state / "inference.json")]
     meta = dict(
         sha=sha,
         paths=paths,
-        policy=CONFIG["policies"][args.checkpoint],
+        policy=args.sweep.CONFIG["policies"][args.checkpoint],
         trainer_command=command,
         inference_command=engine,
         gpu=args.gpu,
@@ -167,6 +170,7 @@ def launch(args, rows, sha):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--experiment", choices=("exp11", "exp8.1"), default="exp11")
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--port", type=int, default=4611)
@@ -176,11 +180,16 @@ def main():
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--state", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.experiment == "exp8.1":
+        from experiments.exp81 import sweep
+    else:
+        from . import sweep
+    args.sweep = sweep
     args.output = args.output.resolve()
     if args.verify and not args.only:
         parser.error("Use --only for verification")
-    if args.only and not args.output.is_relative_to(ROOT / "outputs/exp11-smoke"):
-        parser.error("Use outputs/exp11-smoke for diagnostics")
+    if args.only and not args.output.is_relative_to(ROOT / "outputs" / f"{args.experiment}-smoke"):
+        parser.error(f"Use outputs/{args.experiment}-smoke for diagnostics")
     cuda = Path(sys.prefix) / "lib/python3.12/site-packages/nvidia/cu13"
     os.environ.update(
         HF_HUB_OFFLINE="1",
@@ -193,7 +202,7 @@ def main():
     )
     rows = [
         c
-        for c in captures()
+        for c in captures(sweep.CONFIG)
         if c.checkpoint == args.checkpoint and c.repeat == args.repeat and (not args.only or c.name in args.only)
     ]
     if not rows or (args.only and len(rows) != len(args.only)):
